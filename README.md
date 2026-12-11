@@ -1,7 +1,5 @@
 # Gated Multimodal Fusion with Temporal Attention for Lung Cancer Staging
 
-Code for our COMP 5116 (Machine Learning, Fall 2026, Carleton University) project report:
-
 > **Gated Multimodal Fusion with Temporal Attention for Lung Cancer Stage Classification and Progression Prediction: A Controlled Study on Synthetic Patients.**
 > Kashish Trikha, Aayeshasiddiqua Shaikh, Smitkumar Patel. [`paper/report.pdf`](paper/report.pdf)
 
