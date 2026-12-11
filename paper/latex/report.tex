@@ -1,0 +1,422 @@
+\documentclass{article}
+\usepackage[preprint]{stylefile}
+\usepackage{stylefile,times}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+\usepackage{xcolor}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\z}{\mathbf{z}}
+\newcommand{\h}{\mathbf{h}}
+\newcommand{\W}{\mathbf{W}}
+\newcommand{\bb}{\mathbf{b}}
+\newcommand{\m}{\mathbf{m}}
+\newcommand{\g}{\mathbf{g}}
+\newcommand{\X}{\mathbf{X}}
+\newcommand{\cvec}{\mathbf{c}}
+
+\title{Gated Multimodal Fusion with Temporal Attention for Lung Cancer Stage Classification and Progression Prediction: A Controlled Study on Synthetic Patients}
+
+\author{%
+\makebox[\dimexpr\linewidth-12pt\relax][c]{\textbf{Kashish Trikha}\qquad\textbf{Aayeshasiddiqua Shaikh}\qquad\textbf{Smitkumar Patel}}\\[3pt]
+\makebox[\dimexpr\linewidth-12pt\relax][c]{\mdseries Carleton University, Ottawa, Canada}\\
+\makebox[\dimexpr\linewidth-12pt\relax][c]{\mdseries COMP 5116: Machine Learning, Fall 2026}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Staging lung cancer draws on several kinds of evidence: CT shows anatomy, FDG-PET shows metabolic activity, pathology slides and gene expression describe the tumour biology, and clinical records add patient context. These sources are rarely all available for every patient, and patients are scanned at irregular follow-up visits. We present a multimodal model that (i) encodes each available input with its own network, (ii) combines the encodings with a learned sigmoid gate that is told explicitly which inputs are missing, (iii) summarises a patient's visits with a gated recurrent unit and temporal attention, and (iv) predicts both the stage (I / II / III--IV) and progression within two years. Modality dropout, auxiliary per-modality heads and patient-level splits are used throughout. Because the goal of this stage of the project is to verify the method under fully known conditions, all experiments use a synthetic cohort of 3{,}000 patients (6{,}512 visits) whose hidden stage and growth rate drive five noisy, partly missing inputs. On 600 held-out patients the five-model ensemble reaches 81.0\% stage accuracy (95\% bootstrap CI 77.8--84.2) and 0.852 progression AUC, far above every single input (best: gene expression, 70.2\%). Gated fusion beats late fusion (78.7\%) but not early fusion (81.5\%; McNemar $p=0.74$), and a logistic regression on hand-made summary features reaches 84.7\%, showing that the planted signal is close to linear. Using all visits instead of only the first raises accuracy by 2.5 points on patients with repeated visits, and accuracy degrades gracefully when up to 40\% of inputs are removed at test time. Ablation, gate values, temporal attention, permutation importance and Grad-CAM agree that the model relies on gene expression, PET and clinical data and has not learned to use CT. We discuss what these results do and do not imply for real data.
+\end{abstract}
+
+% ============================================================
+\section{Introduction}
+Lung cancer is the leading cause of cancer death, and its stage decides treatment. Stage is assigned from the size and extent of the primary tumour (T), regional lymph-node involvement (N) and distant metastasis (M). In practice, the evidence for these three factors is spread across modalities: computed tomography (CT) shows anatomy and tumour size, fluorodeoxyglucose positron emission tomography (FDG-PET) shows metabolically active nodes and distant lesions, histopathology and gene expression describe tumour grade and biology, and clinical variables (performance status, weight loss, tumour markers) give context. When the patient is followed over time, repeated examinations additionally show how the disease changes.
+
+A model that uses only one of these sources discards information that a clinician would use, but combining them is hard for four reasons. First, the inputs are heterogeneous: 3D volumes, sets of slide embeddings, a high-dimensional expression vector and a short tabular vector. Second, inputs are frequently missing; a patient may have a PET scan at one visit and not the next, or no tissue sample at all. Third, visits are irregularly spaced and their number varies between patients. Fourth, a model of this kind must be inspectable, because a stage prediction that cannot be explained is of little use.
+
+The literature reviewed for this project (Section~\ref{sec:related}) contains models that address one or two of these issues---CT and PET fusion for subtyping \cite{aksu2025multistage}, image and clinical fusion for survival \cite{ma2024survival,caruso2022multimodal}, serial CT for nodule malignancy \cite{paez2023longitudinal}---but none in the reviewed set combines several imaging and non-imaging modalities, repeated visits, missing inputs and stage prediction in one model.
+
+\paragraph{Scope of this report.} Public cohorts that would allow all five modalities and repeated visits to be linked for the same patients are small and differ in how they were collected. Before applying the method to real data we therefore test it in a controlled setting: a synthetic cohort whose generative process we wrote, so that we know which inputs carry which information. This lets us check whether each component behaves as intended (does the gate down-weight an uninformative input? does the model use later visits?) in a way that real data, with unknown ground truth, cannot. All numbers in this report are on synthetic patients and must not be read as clinical performance.
+
+\paragraph{Contributions.}
+\begin{itemize}\setlength\itemsep{0pt}
+\item A multimodal, longitudinal model with masked gated intermediate fusion, modality dropout, a GRU with temporal attention, and a joint stage and progression objective with auxiliary per-modality heads (Section~\ref{sec:method}).
+\item A synthetic cohort generator with a documented generative model in which each modality is a noisy, partial view of hidden stage and growth factors (Section~\ref{sec:data}).
+\item A comparison with early fusion, late fusion, five single-input models and two classical baselines, plus a four-class setting, a learning curve, robustness to missing inputs and to the number of visits (Section~\ref{sec:exp}).
+\item An explainability analysis (input ablation, gate values, attention weights, permutation importance and Grad-CAM) that identifies a failure of the CT branch which accuracy alone would have hidden.
+\end{itemize}
+
+% ============================================================
+\section{Related Work}\label{sec:related}
+We reviewed 29 studies published between 2022 and 2026 on multimodal deep learning, CT/PET analysis, histopathology, clinical risk models, molecular integration, survival and longitudinal prediction, and explainable AI. Because they differ in data, targets and validation, we compare their designs rather than their reported numbers.
+
+\paragraph{Imaging-based models.} Several studies classify nodules, detect cancer or identify subtypes from CT, PET or both, often with attention mechanisms \cite{rao2026early,rajkumar2026multiscale,hosny2025multimodal,thanoon2023review}. Paez et al.~\cite{paez2023longitudinal} use serial CT to improve malignancy prediction for indeterminate nodules, and histopathology models classify lung and colon tissue with Grad-CAM or SHAP explanations \cite{vanitha2024deep,alsubai2024transfer}. These models learn visual patterns well but omit clinical context and usually consider one examination.
+
+\paragraph{Clinical and registry models.} Tree ensembles and other classifiers on registry data predict metastatic extent \cite{xu2026interpretable}, survival \cite{xiao2026xgboost,tian2026clinical}, treatment allocation \cite{wang2026mapping} or risk \cite{pavithran2025lung}, typically explained with SHAP \cite{lundberg2017shap} or LIME. They show that clinical variables carry prognostic signal but do not use images, and their targets are rarely Stage I--IV. They do motivate the strong classical baselines we include in Section~\ref{sec:exp}.
+
+\paragraph{Multimodal fusion.} Liu et al.~\cite{liu2026multimodal} combine CT, PET, PET reports and clinical data for NSCLC grading with external testing; Aksu et al.~\cite{aksu2025multistage} fuse CT and PET at several intermediate stages for subtype classification. Image and clinical features are fused for survival in \cite{ma2024survival,wang2026survival,caruso2022multimodal}, histology and molecular data for subtyping in \cite{lin2026deep,amin2024multimodal}, and CT radiomics, genomics and clinical data in a federated setting in \cite{ahammed2026privacy}. Sousa et al.~\cite{sousa2023single} find that multimodal gains over single modalities can be small in screening---a result our experiments echo. Ruffini et al.~\cite{ruffini2026missing} directly study missing modalities for survival and compare fusion strategies, and missing-input synthesis has been explored for brain MRI \cite{he2026missing}. Reviews \cite{eftekharian2026artificial,arshad2025artificial,baltrusaitis2019multimodal} describe early (input-level), intermediate (feature-level) and late (decision-level) fusion; most reviewed lung studies use a single baseline time point.
+
+\paragraph{Longitudinal models.} Reviews of longitudinal clinical and EHR learning \cite{pan2026systematic,moglia2025artificial} cover recurrent, convolutional and transformer sequence models, fusion and missing-data handling. Chien et al.~\cite{chien2026longitudinal} model 36 months of health records for pre-diagnostic risk, and Yang et al.~\cite{yang2026pattern} argue for repeated multimodal evidence in interstitial lung disease. These works usually rely on one source or a different target than stage.
+
+\paragraph{Explainability.} Grad-CAM \cite{selvaraju2017gradcam}, SHAP and LIME are widely used \cite{rao2026early,ahammed2026privacy,chien2026longitudinal,rajkumar2026multiscale,xu2026interpretable}, but they explain one image or one tabular vector at a time; how the contribution of each modality changes over a patient's visits is rarely shown.
+
+\paragraph{Positioning.} Table~\ref{tab:positioning} summarises the gap. Our model borrows established components---gated multimodal units \cite{arevalo2017gated}, modality dropout \cite{neverova2016moddrop}, GRUs \cite{cho2014gru}, additive attention \cite{bahdanau2015attention}, multitask learning \cite{caruana1997multitask}---and our contribution is their combination for multimodal, longitudinal staging with explicit missing-input handling, together with a controlled evaluation.
+
+\begin{table}[t]
+\centering\small
+\caption{Coverage of design dimensions in representative reviewed work (\checkmark: addressed; $\circ$: partly).}
+\label{tab:positioning}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Work & Imaging & Clinical & Molecular / WSI & Missing inputs & Repeated visits & Stage target \\
+\midrule
+Liu et al.~\cite{liu2026multimodal} & \checkmark & \checkmark & & & & $\circ$ \\
+Aksu et al.~\cite{aksu2025multistage} & \checkmark & & & & & \\
+Ruffini et al.~\cite{ruffini2026missing} & \checkmark & \checkmark & \checkmark & \checkmark & & \\
+Caruso et al.~\cite{caruso2022multimodal} & \checkmark & \checkmark & & & $\circ$ & \\
+Paez et al.~\cite{paez2023longitudinal} & \checkmark & & & & \checkmark & \\
+Chien et al.~\cite{chien2026longitudinal} & & \checkmark & & & \checkmark & \\
+Xu et al.~\cite{xu2026interpretable} & & \checkmark & & & & $\circ$ \\
+\textbf{This work} & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================
+\section{Method}\label{sec:method}
+
+\subsection{Problem formulation}
+Patient $i$ has $T_i\in\{1,\dots,T_{\max}\}$ visits ($T_{\max}=4$) at times $\tau_{i,1}<\dots<\tau_{i,T_i}$, with gaps $\Delta_{i,t}=\tau_{i,t}-\tau_{i,t-1}$ in years ($\Delta_{i,1}=0$). There are $K=5$ modalities $k\in\mathcal{K}=\{\text{CT},\text{PET},\text{WSI},\text{GEN},\text{CL}\}$. At visit $t$ the observed inputs are
+\begin{equation}
+\X^{(i,t)}_{\text{CT}},\X^{(i,t)}_{\text{PET}}\in\R^{D\times H\times W},\quad
+\mathcal{S}^{(i)}=\{\mathbf{e}^{(i)}_s\}_{s=1}^{S_i}\subset\R^{d_w},\quad
+\mathbf{x}^{(i)}_{\text{GEN}}\in\R^{G},\quad
+\mathbf{x}^{(i,t)}_{\text{CL}}\in\R^{C},
+\end{equation}
+where $\mathcal{S}^{(i)}$ is a set of $S_i\le 4$ slide embeddings from a frozen slide encoder. Slides and genes are baseline measurements attached to the first visit. Availability is encoded by a binary mask $m^{(i,t)}_k\in\{0,1\}$. The targets are the stage $y_i\in\{0,\dots,Q-1\}$ ($Q=3$: I, II, III--IV; or $Q=4$) and a progression label $p_i\in\{0,1\}$ with a validity flag $v_i\in\{0,1\}$; $v_i=0$ means follow-up was too short to know, and such patients are \emph{not} labelled as non-progressors. We learn $f_\theta:\{\X^{(i,t)},\m^{(i,t)},\Delta_{i,t}\}_{t\le T_i}\mapsto(\hat{\mathbf{y}}_i,\hat p_i)$.
+
+\begin{figure}[t]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize, >=Stealth,
+  inp/.style={draw=gray!60, fill=gray!8, rounded corners=2pt, minimum width=1.45cm, minimum height=0.5cm, align=center},
+  enc/.style={draw=blue!55, fill=blue!7, rounded corners=2pt, minimum width=2.25cm, minimum height=0.5cm, align=center},
+  blk/.style={draw=orange!70, fill=orange!8, rounded corners=2pt, minimum height=0.6cm, align=center},
+  outb/.style={draw=teal!60, fill=teal!8, rounded corners=2pt, minimum width=1.7cm, minimum height=0.5cm, align=center}]
+\node[inp] (ct) at (0,2.0) {CT volume};
+\node[inp] (pet) at (0,1.2) {PET volume};
+\node[inp] (wsi) at (0,0.4) {Slide embeddings};
+\node[inp] (gen) at (0,-0.4) {Gene expression};
+\node[inp] (cl) at (0,-1.2) {Clinical vector};
+\node[enc, right=0.35cm of ct] (ect) {3D CNN $E_{\text{CT}}$ + GAP};
+\node[enc, right=0.35cm of pet] (epet) {3D CNN $E_{\text{PET}}$ + GAP};
+\node[enc, right=0.35cm of wsi] (ewsi) {[mean $\|$ max] + MLP};
+\node[enc, right=0.35cm of gen] (egen) {MLP (compression)};
+\node[enc, right=0.35cm of cl] (ecl) {MLP};
+\foreach \a/\b in {ct/ect,pet/epet,wsi/ewsi,gen/egen,cl/ecl} \draw[->] (\a) -- (\b);
+\node[blk, minimum width=1.3cm, minimum height=3.6cm, right=0.55cm of ewsi] (mask) {$\z_k\odot m_k$\\[2pt]$\|$\\[2pt]mask $\m$};
+\foreach \e in {ect,epet,ewsi,egen,ecl} \draw[->] (\e.east) -- (\e.east -| mask.west);
+\node[blk, minimum width=1.4cm, right=0.45cm of mask, yshift=0.7cm] (gate) {gate\\$\g=\sigma(\W_g\z_c{+}\bb_g)$};
+\node[blk, minimum width=1.4cm, below=0.35cm of gate] (fuse) {$\z_{\text{fused}}=$\\MLP$(\g\odot\z_c)$};
+\draw[->] (mask.east |- gate) -- (gate);
+\draw[->] (gate) -- (fuse);
+\node[blk, minimum width=1.3cm, right=0.45cm of fuse] (gru) {GRU over\\$[\z_{\text{fused}}\,\|\,\Delta_t]$};
+\node[blk, minimum width=1.3cm, above=0.35cm of gru] (att) {attention\\$\cvec=\sum_t\alpha_t\h_t$};
+\draw[->] (fuse) -- (gru); \draw[->] (gru) -- (att);
+\node[outb, right=0.4cm of att, yshift=0.3cm] (stage) {Stage (softmax)};
+\node[outb, right=0.4cm of att, yshift=-0.45cm] (prog) {Progression ($\sigma$)};
+\draw[->] (att.east) -- (stage.west); \draw[->] (att.east) -- (prog.west);
+\node[outb, below=0.55cm of gru, minimum width=2.6cm] (aux) {Auxiliary heads $A_k\z_k$};
+\draw[->, dashed, gray] (ecl.east) ++(0.25,0) |- (aux.west);
+\begin{scope}[on background layer]
+\node[draw=gray!50, dashed, rounded corners, fit=(fuse)(gate)(gru)(att), inner sep=4pt, label={[font=\scriptsize, gray]above:repeated for every visit $t=1,\dots,T_i$}] {};
+\end{scope}
+\end{tikzpicture}}
+\caption{Architecture. Each available input is encoded to a 128-d vector; missing inputs are zeroed and flagged in the mask $\m$. A sigmoid gate weights the concatenated features per visit, a GRU with time gaps runs over the visits and attention pools the hidden states into a patient vector $\cvec$ used by the stage and progression heads. Auxiliary heads on each $\z_k$ are used only in the loss.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Modality encoders}
+Every encoder maps its input to $\z_k\in\R^{d}$ with $d=128$ (Figure~\ref{fig:arch}).
+
+\paragraph{CT and PET.} Each volume is encoded by its own 3D CNN $E_k$ of three blocks $\text{Conv}^{3\times3\times3}\!\to\text{GroupNorm}\!\to\text{ReLU}$ with 8, 16 and 32 channels and $2\times2\times2$ max-pooling after the first two blocks (GroupNorm \cite{wu2018group} is used because batches contain few scans of each modality). The feature maps $\mathbf{F}_k\in\R^{32\times D'\times H'\times W'}$ are averaged (GAP) and projected:
+\begin{equation}
+\mathbf{F}^{(i,t)}_k=E_k\big(\X^{(i,t)}_k;\theta_k\big),\qquad
+\z^{(i,t)}_k=\text{ReLU}\Big(\W_k\,\tfrac{1}{D'H'W'}\textstyle\sum_{u}\mathbf{F}^{(i,t)}_{k,:,u}+\bb_k\Big).
+\end{equation}
+The CNNs run only on visits where the scan exists. Separate encoders are used because CT (attenuation) and PET (uptake) intensities mean different things. Our Stage~3 project design called for pretrained 3D backbones (Med3D/MedicalNet \cite{chen2019med3d}, CT-FM); on synthetic volumes pretrained weights would not transfer, so the encoders are trained from scratch.
+
+\paragraph{Pathology slides.} A patient may have several slides. To be invariant to their number and order we pool mean and max over valid slides:
+\begin{equation}
+\z_{\text{WSI}}=\phi_{\text{WSI}}\Big(\Big[\tfrac{1}{S_i}\textstyle\sum_{s}\mathbf{e}_s\;\Big\|\;\max_s\mathbf{e}_s\Big]\Big),
+\end{equation}
+where $\phi_{\text{WSI}}$ is LayerNorm $\to$ dropout(0.5) $\to$ linear $1536\!\to\!64$ $\to$ ReLU $\to$ dropout(0.3) $\to$ linear $64\!\to\!128$ $\to$ ReLU.
+
+\paragraph{Genes and clinical variables.} Both are encoded by a two-layer MLP with a 64-unit bottleneck, $\phi(\mathbf{x})=\text{ReLU}(\W_2\,\text{ReLU}(\W_1\,\text{Drop}(\mathbf{x})))$. For genes ($G=2000\!\to\!64\!\to\!128$, input dropout 0.5) the bottleneck acts as a compression layer that limits overfitting to thousands of noisy features; for clinical variables ($C=12\!\to\!64\!\to\!128$, dropout 0.1) it lets non-linear interactions form. Gene and clinical features are standardised with statistics from the training fold only.
+
+\subsection{Masked gated intermediate fusion}
+Fusing \emph{features} rather than raw inputs (early fusion) or final predictions (late fusion) lets each input be encoded in its own way while still allowing interactions between inputs \cite{baltrusaitis2019multimodal}. Missing inputs need care: a zero vector is ambiguous (``absent'' vs.\ ``present but small''). We therefore mask the features and append the mask itself:
+\begin{equation}
+\z^{(i,t)}_c=\Big[\,m^{(i,t)}_{1}\z^{(i,t)}_{1}\;\big\|\;\cdots\;\big\|\;m^{(i,t)}_{K}\z^{(i,t)}_{K}\;\big\|\;\m^{(i,t)}\Big]\in\R^{Kd+K}.
+\end{equation}
+A sigmoid gate, in the spirit of gated multimodal units \cite{arevalo2017gated}, decides element-wise how much of each feature passes:
+\begin{equation}
+\g^{(i,t)}=\sigma\big(\W_g\z^{(i,t)}_c+\bb_g\big),\qquad
+\z^{(i,t)}_{\text{fused}}=\text{ReLU}\big(\W_f\,\text{Drop}(\g^{(i,t)}\odot\z^{(i,t)}_c)+\bb_f\big)\in\R^{d}.
+\label{eq:gate}
+\end{equation}
+Because $\g$ depends on $\m$, the network can learn, for example, to rely more on PET when CT is missing. The mean of $\g$ over the 128 entries of block $k$ is used later as a measure of how much the model lets that input through.
+
+\paragraph{Modality dropout.} To avoid relying on one dominant input \cite{neverova2016moddrop}, during training each available input at each visit is removed with probability $p=0.25$:
+\begin{equation}
+\tilde m^{(i,t)}_k=m^{(i,t)}_k\,b^{(i,t)}_k,\quad b^{(i,t)}_k\sim\text{Bernoulli}(1-p),
+\end{equation}
+and the original mask is restored if all inputs of a visit would be dropped.
+
+\paragraph{Baseline fusion rules.} For comparison we replace Eq.~(\ref{eq:gate}) by (a) \emph{early fusion}, the fixed average $\z_{\text{fused}}=\sum_k m_k\z_k/\max(1,\sum_k m_k)$ with no learned weights, and (b) \emph{late fusion}, where each $\z_k$ has its own stage classifier and the predicted class probabilities are averaged over available inputs and visits. Everything else is unchanged.
+
+\subsection{Longitudinal modelling with temporal attention}
+The fused visit vectors, each concatenated with the time gap, are processed in chronological order by a GRU \cite{cho2014gru}:
+\begin{align}
+\mathbf{x}_t&=[\z_{\text{fused},t}\,\|\,\Delta_t],\\
+\mathbf{r}_t&=\sigma(\W_r\mathbf{x}_t+\mathbf{U}_r\h_{t-1}+\bb_r),\qquad
+\mathbf{u}_t=\sigma(\W_u\mathbf{x}_t+\mathbf{U}_u\h_{t-1}+\bb_u),\\
+\tilde\h_t&=\tanh\big(\W_h\mathbf{x}_t+\mathbf{U}_h(\mathbf{r}_t\odot\h_{t-1})+\bb_h\big),\qquad
+\h_t=(1-\mathbf{u}_t)\odot\h_{t-1}+\mathbf{u}_t\odot\tilde\h_t .
+\end{align}
+Including $\Delta_t$ lets the recurrence distinguish a change over two months from one over two years. Sequences are packed so padded visits never enter the GRU. Rather than using only the last state, which assumes the latest visit is the most informative, we pool with additive attention \cite{bahdanau2015attention}:
+\begin{equation}
+\alpha_t=\frac{\exp(\mathbf{w}_a^\top\h_t)\,\mathbf{1}[t\le T_i]}{\sum_{t'\le T_i}\exp(\mathbf{w}_a^\top\h_{t'})},\qquad
+\cvec_i=\sum_{t=1}^{T_i}\alpha_t\h_t .
+\end{equation}
+The weights $\alpha_t$ show which visits the prediction depends on. A patient with one visit is handled by the same path ($\alpha_1=1$).
+
+\subsection{Prediction heads and training objective}
+Two linear heads read the patient vector:
+\begin{equation}
+\hat{\mathbf{y}}_i=\text{softmax}(\W_s\cvec_i+\bb_s)\in\Delta^{Q-1},\qquad
+\hat p_i=\sigma(\mathbf{w}_p^\top\cvec_i+b_p).
+\end{equation}
+In addition, auxiliary linear heads $A_k$ predict the stage from each modality feature $\z^{(i,t)}_k$ separately. They force every encoder to learn stage-relevant features on its own, instead of letting strong inputs mask weak ones, and they are what Grad-CAM differentiates. The loss for a mini-batch $\mathcal{B}$ is
+\begin{equation}
+\mathcal{L}(\theta)=\underbrace{\frac{1}{|\mathcal{B}|}\sum_{i}\text{CE}_w(\hat{\mathbf{y}}_i,y_i)}_{\text{stage}}
++\lambda_p\underbrace{\frac{\sum_i v_i\,\text{BCE}(\hat p_i,p_i)}{\max(1,\sum_i v_i)}}_{\text{progression, valid labels only}}
++\lambda_a\underbrace{\frac{\sum_{i,t,k}\tilde m^{(i,t)}_k\,\text{CE}_w(A_k\z^{(i,t)}_k,y_i)}{\sum_{i,t,k}\tilde m^{(i,t)}_k}}_{\text{auxiliary}},
+\end{equation}
+with $\lambda_p=0.5$, $\lambda_a=0.3$ and $\text{CE}_w$ the cross-entropy with class weights $w_c=N/(Q\,N_c)$ computed on the training fold (equal to 1 for the balanced three-class setting). The two tasks share all layers up to $\cvec$, a form of multitask learning \cite{caruana1997multitask}; the validity weight $v_i$ ensures that patients with unknown outcome contribute to staging but not to progression. Algorithm~\ref{alg:train} summarises training.
+
+\begin{algorithm}[t]
+\caption{Training and evaluation protocol}\label{alg:train}
+\small
+\begin{algorithmic}[1]
+\State Hold out 20\% of patients as test set $\mathcal{D}_{\text{te}}$ (stratified by stage and source cohort); split the rest into 5 patient-level folds
+\For{fold $f=1,\dots,5$}
+  \State Fit imputation and standardisation on the training patients of fold $f$ only
+  \For{epoch $=1,\dots,60$}
+    \For{mini-batch $\mathcal{B}$ of 32 patients}
+      \State $\z^{(i,t)}_k\gets$ encoders on available inputs; $\tilde m_k\gets m_k b_k$ (modality dropout)
+      \State $\z_{\text{fused}}\gets$ Eq.~(\ref{eq:gate}); $\h_t\gets\text{GRU}([\z_{\text{fused},t}\|\Delta_t],\h_{t-1})$; $\cvec\gets\sum_t\alpha_t\h_t$
+      \State $\theta\gets\text{AdamW}(\theta,\nabla_\theta\mathcal{L})$ with gradient-norm clipping at 5
+    \EndFor
+    \State Halve the learning rate if the validation loss has not improved for 3 epochs; stop after 10
+  \EndFor
+  \State Keep the weights with the lowest validation loss
+\EndFor
+\State Report CV mean $\pm$ SD and the test result of the 5-model ensemble (averaged probabilities)
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Explainability}
+We use five complementary tools. (1) \emph{Input ablation:} test accuracy when one modality's mask is set to zero for all patients. (2) \emph{Gate values:} the mean of $\g$ over each modality block, averaged over visits where the input is present. (3) \emph{Temporal attention:} mean $\alpha_t$ by visit position for patients with at least two visits. (4) \emph{Permutation importance} \cite{breiman2001random} of each clinical variable: the accuracy drop when that column is shuffled across test patients. We use it as a model-agnostic stand-in for SHAP \cite{lundberg2017shap} that needs no extra assumptions about feature independence within the network. (5) \emph{Grad-CAM} \cite{selvaraju2017gradcam} on the last CNN block of the CT and PET encoders: with feature maps $\mathbf{F}^{c}$ and the auxiliary score $s_y=[A_k\z_k]_y$ for the true class,
+\begin{equation}
+\beta_c=\frac{1}{|U|}\sum_{u}\frac{\partial s_y}{\partial \mathbf{F}^{c}_u},\qquad
+\text{CAM}_u=\text{ReLU}\Big(\sum_c\beta_c\,\mathbf{F}^{c}_u\Big),
+\end{equation}
+trilinearly upsampled to the input size.
+
+\paragraph{Hypotheses.} \textbf{H1}: combining inputs beats every single input. \textbf{H2}: learned gated fusion beats fixed early and late fusion. \textbf{H3}: using several visits beats using only the first. \textbf{H4}: masking and modality dropout make accuracy degrade gradually, not abruptly, as inputs go missing. \textbf{H5}: the explanations recover which inputs carry signal in the generator.
+
+% ============================================================
+\section{Synthetic Cohort}\label{sec:data}
+We generate $N=3000$ patients (seed 7). Each patient has a hidden stage $s_i\in\{0,1,2,3\}$ (1000 Stage I, 1000 Stage II, 500 Stage III, 500 Stage IV, so the three-class target is balanced) and a hidden growth rate $\gamma_i\sim\mathcal{N}(0,1)$. Modalities see a noisy severity $\tilde s_i=s_i+\epsilon_i$, $\epsilon_i\sim\mathcal{N}(0,0.3^2)$, through TNM-like latent factors:
+\begin{gather}
+T_i=\text{clip}\big(\text{round}(0.8\tilde s_i+\eta^T_i),1,4\big),\qquad
+N_i=\text{clip}\big(\text{round}(0.75\tilde s_i+\eta^N_i),0,3\big),\\
+M_i\sim\text{Bernoulli}\big(0.8\,\mathbf{1}[s_i{=}3]+0.08\,\mathbf{1}[s_i{=}2]\big),
+\end{gather}
+with $\eta^T\sim\mathcal{N}(0.8,0.6^2)$, $\eta^N\sim\mathcal{N}(-0.3,0.6^2)$. Patients have 1--4 visits (probabilities 0.35, 0.30, 0.20, 0.15; 6{,}512 visits in total) separated by $\Delta\sim\mathcal{U}(0.15,0.8)$ years. A source-cohort flag $c_i\sim\text{Bernoulli}(0.4)$ adds a batch effect.
+
+\paragraph{CT and PET} are $16\times24\times24$ volumes with two ellipsoidal lungs on soft-tissue background. With $B(\mathbf{u};\mathbf{c},r)$ a soft ball, the tumour radius grows over time, $r_{i,t}=(0.9+0.55T_i)(1+0.25\gamma_i\tau_{i,t})+\mathcal{N}(0,0.35^2)$, and
+\begin{align}
+\X_{\text{CT}}&=\text{bg}+0.45B(\mathbf{c}_i,r_{i,t})+0.35\,\mathbf{1}[N_i{>}0]\,B(\mathbf{c}_{\text{node}},0.6{+}0.45N_i)+\mathcal{N}(0,0.12^2),\\
+\X_{\text{PET}}&=0.05+(0.25{+}0.12\tilde s_i{+}0.08\gamma_i)B(\mathbf{c}_i,0.8r_{i,t})\nonumber\\
+&\quad+(0.10{+}0.08N_i)\mathbf{1}[N_i{>}0]\,B(\mathbf{c}_{\text{node}},1.2)+M_i\,a_iB(\mathbf{c}_{\text{met}},\rho_i)+\text{noise}.
+\end{align}
+CT therefore carries tumour size and nodes as \emph{intensity edges inside the lung}, while PET carries uptake that scales directly with severity plus a distant hot spot for M1 (Figure~\ref{fig:data}).
+
+\paragraph{Slides} ($d_w=768$, 1--4 per patient) are $\mathbf{e}_s=g_i\mathbf{q}_1+\iota_i\mathbf{q}_2+\boldsymbol{\xi}_i+\boldsymbol{\xi}_s$ with grade $g_i=0.55\tilde s_i+\mathcal{N}(0,0.55^2)$, invasion $\iota_i=0.45T_i+0.3N_i+\mathcal{N}(0,0.6^2)$, fixed directions $\mathbf{q}_1,\mathbf{q}_2$ and unit-variance noise per patient and per slide. \textbf{Genes} ($G=2000$) follow a sparse low-rank model, $\mathbf{x}_{\text{GEN}}=0.42(\tilde s_i-1.5)\boldsymbol{\ell}_s+0.55\gamma_i\boldsymbol{\ell}_\gamma+c_i\boldsymbol{\beta}+\mathcal{N}(\mathbf{0},\mathbf{I})$ where $\boldsymbol{\ell}_s,\boldsymbol{\ell}_\gamma$ have about 3\% non-zero loadings. \textbf{Clinical} variables (12 per visit) include age, sex, pack-years, ECOG, weight loss, CEA, LDH, haemoglobin, BMI, cough, histology and cohort; six of them depend on $\tilde s_i+0.2\gamma_i\tau_{i,t}$ (and CEA, LDH also on $M_i$), the rest are pure noise.
+
+\paragraph{Missing inputs and labels.} CT is present at each visit with probability 0.6, PET with 0.5; slides exist for 84.7\% and genes for 75.1\% of patients; clinical data are always present. Progression is $p_i=\mathbf{1}[1.1(\tilde s_i-1.5)+1.6\gamma_i+\mathcal{N}(0,0.7^2)>\text{median}]$ (50.5\% positive) and is \emph{valid} for 75.8\% of patients. Because the growth rate dominates progression, a model must estimate change over time or uptake, not only stage.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.68\linewidth]{figures/data_examples.pdf}
+\caption{Synthetic CT (top) and PET (bottom) for one patient per stage, at the axial slice through the tumour (maximum of the smoothed PET). Each square is one voxel of the $16{\times}24{\times}24$ volume, shown without smoothing. Tumour uptake, nodal uptake and a distant hot spot (Stage IV) increase with stage; CT contrast is subtle and noisy by design.}
+\label{fig:data}
+\end{figure}
+
+% ============================================================
+\section{Experiments}\label{sec:exp}
+\subsection{Setting}
+\paragraph{Protocol.} 600 patients (20\%) are held out as a test set before any training, stratified by stage and cohort; the remaining 2{,}400 form 5 patient-level folds (1{,}920 train / 480 validation each). All visits of a patient stay in the same partition. We report the cross-validation (CV) mean $\pm$ SD and the test result of the ensemble of the five fold models \cite{lakshminarayanan2017ensembles}. Metrics: accuracy, macro-F1 and balanced accuracy for stage; AUC and accuracy at 0.5 for progression, on patients with valid labels. Differences between models on the same test patients are tested with an exact McNemar test.
+
+\paragraph{Compared approaches.} (i) Our gated fusion; (ii) early fusion and (iii) late fusion (Section~\ref{sec:method}), as the two standard alternatives in the literature \cite{baltrusaitis2019multimodal,ruffini2026missing}; (iv) five single-input models (same architecture, one mask switched on); (v) two classical baselines, in line with the clinical machine-learning work reviewed \cite{xiao2026xgboost,xu2026interpretable}: gradient-boosted trees (histogram GBDT \cite{ke2017lightgbm}, 400 iterations, learning rate 0.05, native missing-value handling) and $\ell_2$-regularised logistic regression ($C=0.5$, mean imputation plus missingness indicators). Both use the clinical vector of the last visit, three summary statistics (mean, max, fraction above 0.7) of the last CT and PET volume, and 32 principal components each of the mean slide embedding and of the gene vector, fitted on the development patients.
+
+\paragraph{Implementation.} PyTorch \cite{paszke2019pytorch}; 0.90\,M parameters; AdamW \cite{loshchilov2019adamw} (learning rate $5\cdot10^{-4}$, weight decay $10^{-2}$), batch of 32 patients, at most 60 epochs with early stopping (patience 10) on validation loss, modality dropout 0.25, $d=128$. Training the main model (5 folds) takes about 6 minutes on a laptop CPU. Code, synthetic-data generator and result files: \url{https://github.com/YOUR-USERNAME/lung-cancer-multimodal-staging}.
+
+\subsection{Main results}
+Table~\ref{tab:main} gives the results of the main model. The ensemble classifies 81.0\% of test patients correctly (95\% bootstrap CI 77.8--84.2\%), with near-identical macro-F1 and balanced accuracy, and reaches an AUC of 0.852 for two-year progression. CV validation accuracy (78.6\%) is close to the per-fold test accuracy (79.6\%), so model selection did not overfit the validation folds; the ensemble adds 1.4 points. The training accuracy of 94.5\% indicates a generalisation gap that we examine with the learning curve below. Results are similar in the two synthetic source cohorts (80.6\% and 81.6\%).
+
+\begin{table}[t]
+\centering\small
+\caption{Main model, three classes. CV: mean $\pm$ SD over 5 folds. Test: 600 held-out patients.}
+\label{tab:main}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Metric (\%) & Train (CV) & Validation (CV) & Test, per fold & \textbf{Test, ensemble} \\
+\midrule
+Stage accuracy & 94.5 $\pm$ 2.6 & 78.6 $\pm$ 1.8 & 79.6 $\pm$ 1.2 & \textbf{81.0} \\
+Stage macro-F1 & 94.4 $\pm$ 2.7 & 78.5 $\pm$ 1.8 & 79.5 $\pm$ 1.1 & \textbf{80.9} \\
+Balanced accuracy & 94.5 $\pm$ 2.6 & 78.6 $\pm$ 1.8 & 79.6 $\pm$ 1.2 & \textbf{81.0} \\
+Progression AUC & 83.1 $\pm$ 0.5 & 80.5 $\pm$ 0.6 & 84.7 $\pm$ 0.7 & \textbf{85.2} \\
+Progression accuracy & 75.5 $\pm$ 0.9 & 73.2 $\pm$ 1.1 & 76.4 $\pm$ 1.1 & \textbf{76.2} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/confusion.pdf}
+\caption{Test confusion matrices (counts and row percentages). (a) Three classes. (b) Four classes. Errors fall almost only between neighbouring stages.}
+\label{fig:cm}
+\end{figure}
+
+Figure~\ref{fig:cm}(a) shows that errors occur only between adjacent stages: no Stage I patient is predicted III--IV and vice versa. Stage II is the hardest class (69\% recall), as expected for the middle of an ordinal scale whose latent severity overlaps both neighbours. In the four-class setting (Figure~\ref{fig:cm}b) the model reaches 77.7\% accuracy, 78.4\% macro-F1 and 79.2\% balanced accuracy (validation 74.5 $\pm$ 1.8\%); Stage IV, which has a distinctive distant PET hot spot, is recognised best (96\% recall vs.\ 72\% for Stage III), even though Stages III and IV have half as many patients as Stages I and II.
+
+\subsection{Comparison with single inputs, other fusion rules and classical baselines}
+\begin{table}[t]
+\centering\small
+\caption{Comparison on the test set (three classes). ``Own'' = accuracy only on test patients who have that input. Progression AUC on patients with valid labels.}
+\label{tab:compare}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+& Model & Val. acc. (CV) & Test acc. & Test F1 & Own acc. (n) & Prog. AUC \\
+\midrule
+\multirow{3}{*}{Fusion} & \textbf{Gated (ours)} & 78.6 $\pm$ 1.8 & 81.0 & 80.9 & -- & 0.852 \\
+& Early (fixed average) & 78.8 $\pm$ 2.2 & \textbf{81.5} & \textbf{81.5} & -- & 0.852 \\
+& Late (average of predictions) & 76.3 $\pm$ 1.9 & 78.7 & 78.7 & -- & \textbf{0.905} \\
+\midrule
+\multirow{2}{*}{Classical} & Gradient-boosted trees & -- & 82.2 & 82.4 & -- & -- \\
+& Logistic regression & -- & \textbf{84.7} & \textbf{84.8} & -- & -- \\
+\midrule
+\multirow{5}{*}{Single} & Gene expression & 66.6 $\pm$ 2.0 & 70.2 & 71.0 & 82.3 (446) & 0.768 \\
+& Clinical & 67.2 $\pm$ 1.4 & 68.3 & 68.1 & 68.3 (600) & 0.762 \\
+& PET & 59.5 $\pm$ 1.4 & 62.3 & 62.1 & 71.5 (453) & 0.851 \\
+& Pathology slides & 57.3 $\pm$ 0.9 & 59.7 & 60.1 & 65.3 (507) & 0.758 \\
+& CT & 32.9 $\pm$ 1.6 & 32.8 & 32.7 & 32.6 (497) & 0.484 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/comparison.pdf}
+\caption{Test accuracy of all approaches; ticks mark mean validation accuracy. The dashed line is chance (33.3\%).}
+\label{fig:compare}
+\end{figure}
+
+Table~\ref{tab:compare} and Figure~\ref{fig:compare} answer H1 and H2.
+
+\textbf{H1 is supported.} Every fusion model outperforms the best single input by at least 8.5 points (gated 81.0\% vs.\ genes 70.2\%; McNemar $p<10^{-6}$). Even on the subset that has genes, gene-only accuracy (82.3\%) only matches the fused model on \emph{all} patients, so fusion mainly helps by covering patients whose strongest inputs are missing. No single input suffices because each sees only part of the latent factors: PET is strong on uptake and metastasis, slides and genes on grade, clinical variables on symptoms.
+
+\textbf{H2 is only partly supported.} Gated fusion beats late fusion by 2.3 points on stage (McNemar $p=0.15$, not significant at 600 patients) but is \emph{not} better than the parameter-free early fusion (81.0\% vs.\ 81.5\%, $p=0.74$; the two models disagree on only 37 patients). In this generator every input contributes additively and roughly linearly to severity, so there is little for a learned gate to exploit beyond averaging. Late fusion, conversely, gives the best progression AUC (0.905): because each modality keeps its own classifier, the strong PET uptake signal (single-PET AUC 0.851), which depends on the growth rate, is not diluted by inputs that mostly encode stage.
+
+\textbf{Classical baselines are strong.} Logistic regression on hand-made summaries reaches 84.7\% and gradient-boosted trees 82.2\%, both above every neural variant. This is an important negative result: the planted signal is close to linear in a few well-chosen statistics (e.g.\ maximum PET intensity captures uptake and metastasis directly), and the classical models receive these statistics for free while the CNNs must learn them from 1{,}920 patients. The reviewed observation that multimodal deep models do not always beat simpler pipelines \cite{sousa2023single} is reproduced here. The neural model's advantages---learning image features without hand-crafting, modelling visit sequences, and producing explanations---are expected to matter more on real images, but this experiment does not demonstrate that.
+
+\subsection{Training behaviour and amount of data}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/training.pdf}
+\caption{Training curves of the main model for the five folds (one line per fold).}
+\label{fig:train}
+\end{figure}
+
+Figure~\ref{fig:train} shows that validation loss reaches its minimum after only 5--11 epochs, while training loss keeps decreasing; training stops 10 epochs later and the best epoch is kept. The quick onset of overfitting is consistent with the high training accuracy. Figure~\ref{fig:lr}(a) shows the learning curve: training on 480, 960 and 1{,}920 patients per fold gives validation accuracies of 73.1\%, 75.9\% and 78.6\% and test accuracies of 75.2\%, 78.8\% and 81.0\%. Accuracy is still rising at the largest size and the train--validation gap shrinks from 20.0 to 15.8 points, so the model is data-limited: more patients would help more than a larger network. This matters for the real cohorts, which are smaller than 1{,}920 patients.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/learning_roc.pdf}
+\caption{(a) Learning curve. (b) ROC curves for two-year progression on test patients with valid labels.}
+\label{fig:lr}
+\end{figure}
+
+\subsection{Repeated visits and missing inputs}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/robustness.pdf}
+\caption{(a) Test accuracy when each available input (including clinical data) is additionally removed with the given probability (mean $\pm$ SD of 2 draws; at least one input kept). (b) Accuracy on the 407 test patients with $\ge$2 visits when the model sees only their first $k$ visits. (c) t-SNE \cite{vandermaaten2008tsne} of the attention-pooled patient vector $\cvec$ (ensemble average).}
+\label{fig:robust}
+\end{figure}
+
+\textbf{H3 is supported.} We re-evaluated the trained ensemble on the 407 test patients with at least two visits, giving it only their first $k$ visits (Figure~\ref{fig:robust}b). Accuracy rises from 78.6\% with the first visit to 80.1\%, 81.3\% and 81.1\% with two, three and four, a gain of 2.5 points that comes purely from the recurrent path, since the weights are fixed. The curve flattens after three visits because few patients have four and because the stage label does not change between visits in this generator; later visits help by adding new scans (each visit has a fresh, independently missing CT/PET) and by revealing growth. Mean attention (Figure~\ref{fig:explain}c) is highest for visit 2 (0.41 vs.\ 0.32 for visit 1), i.e.\ the model does not simply take the latest or the first visit.
+
+\textbf{H4 is supported.} Accuracy by number of available inputs grows from 65.4\% (2 inputs, $n{=}26$) to 77.4\% (3, $n{=}93$) and 83.8\% (4, $n{=}229$), and is 81.7\% with all five ($n{=}251$). When we additionally remove each input with probability $q$ at test time (Figure~\ref{fig:robust}a), accuracy stays flat up to $q=0.4$ (81.2 $\pm$ 1.0\%) and falls to 79.4\% at $q=0.6$ and 74.9\% at $q=0.8$, still far above chance. Modality dropout during training has made the model tolerant of inputs it has not seen together. The t-SNE plot (Figure~\ref{fig:robust}c) shows that the learned patient vectors are ordered along a single curve from Stage I to III--IV, consistent with the ordinal latent severity, with overlap only at class borders.
+
+\subsection{Explanations}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/explain.pdf}
+\caption{Explanations of the main model on the test set. (a) Accuracy drop when one input is removed for all patients. (b) Mean gate value per input block. (c) Mean temporal attention by visit (patients with $\ge$2 visits). (d) Permutation importance of clinical variables.}
+\label{fig:explain}
+\end{figure}
+
+\textbf{H5 is largely supported, and the explanations reveal a failure.} Removing gene expression costs 6.3 points, clinical data 1.0, PET 0.3, and slides or CT nothing (Figure~\ref{fig:explain}a). The small drops for PET and slides do not mean they are useless (they reach 62\% and 60\% alone) but that their information is redundant given the other inputs. The gate (Figure~\ref{fig:explain}b) lets through least of CT (0.44) and most of genes (0.63) and clinical data (0.60). Permutation importance (Figure~\ref{fig:explain}d) ranks CEA, weight loss and cough---three of the six variables that depend on severity in the generator---highest, while the pure-noise variables (age, sex, BMI, cohort) have zero or slightly negative importance. Some severity-linked variables (LDH, ECOG) also show small negative values; with 600 patients, single-column permutations move accuracy by only a few patients, and correlated clinical variables can substitute for each other.
+
+All three views agree that \emph{the CT branch has learned nothing}: CT alone is at chance (32.8\%), removing it changes nothing, and its gate is lowest. The generator does encode tumour size in CT, but as a weak intensity edge (tumour 0.57 vs.\ lung 0.12, next to soft tissue at 0.55, with noise SD 0.12) in a $16{\times}24{\times}24$ volume that GAP averages over. A from-scratch 3D CNN trained with the auxiliary loss did not find this signal before early stopping. Grad-CAM (Figure~\ref{fig:gradcam}) confirms it: PET maps are centred on the lesion when its uptake is visible (Stage II and III--IV), whereas CT maps highlight the lungs or the body border rather than the tumour. Without the explanations, the 81\% overall accuracy would have hidden this defect. Remedies to test next are a pretrained CT encoder \cite{chen2019med3d}, attention pooling instead of GAP, or a lung-window intensity normalisation.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.66\linewidth]{figures/gradcam.pdf}
+\caption{Grad-CAM for one test patient per class (main model, fold 1), axial slice through the tumour; maps are normalised per slice and voxels are shown without smoothing. For Stage II and III--IV the PET map is centred on the lesion; for Stage I, whose uptake is faint, it is diffuse. CT maps highlight the lungs or the body border rather than the tumour, consistent with the CT branch failing to learn.}
+\label{fig:gradcam}
+\end{figure}
+
+\subsection{Discussion and limitations}
+The experiments show that the pipeline does what it was designed to do when the ground truth is known: it combines partial inputs, uses repeated visits, tolerates missing data, and its explanations point to the inputs that carry signal. They also show three things that change how the method should be presented. First, on this data the learned gate is not better than averaging, and simple classical models on good summary features are better still; claims of superiority for gated fusion therefore require real data with non-additive interactions between modalities, and should be tested against such baselines. Second, a component can fail silently inside a well-performing ensemble, which argues for always reporting single-input and ablation results. Third, the model is data-limited at 1{,}920 training patients.
+
+The main limitation is that the data are synthetic. The generator encodes our assumptions (additive, near-linear effects, independent missingness, stage constant over visits); real cohorts have correlated missingness, scanner and site differences, label noise and far fewer patients with all inputs. Our image volumes are much smaller than clinical scans, and the slide and gene inputs are simulated embeddings rather than outputs of real encoders. The progression horizon and the 3-class grouping follow the project plan but were not tuned. Finally, the test set of 600 patients cannot separate differences of one or two points.
+
+% ============================================================
+\section{Conclusion}
+We designed and evaluated a multimodal longitudinal model for lung cancer staging and progression that encodes CT, PET, pathology slides, gene expression and clinical data separately, fuses them with a mask-aware sigmoid gate, summarises irregular visits with a time-aware GRU and attention, and trains jointly on stage and progression with modality dropout and auxiliary heads. On a controlled synthetic cohort of 3{,}000 patients it reaches 81.0\% three-class and 77.7\% four-class test accuracy and 0.852 progression AUC, outperforms every single input by a wide margin, gains 2.5 points from repeated visits, and degrades gracefully as inputs go missing. It does not outperform fixed early fusion or a logistic regression on hand-made features, and its CT encoder fails to learn---a defect exposed by ablation, gate values and Grad-CAM. The next steps are to fix the CT branch with a pretrained encoder, and to run the same protocol on real public cohorts (ACRIN 6668 PET/CT and TCGA-LUAD) with per-cohort reporting and the classical baselines included from the start.
+
+{\footnotesize
+\setlength{\bibsep}{1.5pt plus 0.5pt}
+\bibliographystyle{abbrv}
+\bibliography{references}
+}
+
+\end{document}

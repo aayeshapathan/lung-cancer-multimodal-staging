@@ -1,0 +1,24 @@
+# data (large; TCIA/GDC data must not be redistributed)
+data/
+raw/
+*.svs
+*.dcm
+# results of new runs (results_synthetic/ is kept on purpose)
+results/
+results_*/
+!results_synthetic/
+# Python / environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+# LaTeX build files
+paper/latex/*.aux
+paper/latex/*.bbl
+paper/latex/*.blg
+paper/latex/*.log
+paper/latex/*.out
+paper/latex/*.pdf
+# OS
+.DS_Store
