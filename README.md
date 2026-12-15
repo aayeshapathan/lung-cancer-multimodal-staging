@@ -44,7 +44,7 @@ paper/scripts/            extra analyses (baselines, visits, robustness, t-SNE) 
 Python 3.10 or newer.
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/lung-cancer-multimodal-staging.git
+git clone https://github.com/aayeshapathan/lung-cancer-multimodal-staging.git
 cd lung-cancer-multimodal-staging
 python3 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
